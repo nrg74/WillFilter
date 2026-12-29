@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Animal Camera</title>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#12261f;color:#eef4e4;font:15px/1.45 'Bricolage Grotesque',system-ui,sans-serif}
+main{max-width:1200px;margin:auto;padding:20px;display:grid;grid-template-columns:minmax(0,1fr) 310px;gap:20px}
+h1{grid-column:1/-1;margin:0;font-size:2rem;font-weight:800}
+.stage{--a:1.333;position:relative;width:min(100%,calc(78vh * var(--a)));aspect-ratio:var(--a);margin:auto;background:#07130f;border-radius:24px;overflow:hidden}
+.mirror{position:absolute;inset:0;transform:scaleX(-1)}
+.mirror canvas{position:absolute;inset:0;width:100%;height:100%}
+#gl{transition:opacity .25s}
+#status{position:absolute;left:12px;right:12px;bottom:12px;padding:8px 14px;background:#000a;border-radius:12px;text-align:center}
+#video{position:fixed;width:2px;height:2px;opacity:0;pointer-events:none}
+button{font:inherit;font-weight:600;padding:10px;border:1px solid #47665a;border-radius:12px;background:#1d392f;color:inherit;cursor:pointer}
+button[aria-pressed=true],#start{background:#ffbd3e;color:#20190a;border-color:#ffbd3e}
+button:disabled{opacity:.45;cursor:default}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:16px}
+label{display:block;margin:8px 0}
+input[type=range]{width:100%;accent-color:#ffbd3e}
+small{display:block;color:#a9c2b5}
+@media(max-width:760px){main{grid-template-columns:minmax(0,1fr);padding:12px}}
+</style>
+</head>
+<body>
+<main>
+  <h1>Animal Camera</h1>
+  <div>
+    <div class="stage" id="stage">
+      <div class="mirror"><canvas id="view"></canvas><canvas id="gl"></canvas></div>
+      <div id="status" role="status">Press Start camera to begin.</div>
+    </div>
+    <video id="video" playsinline muted></video>
+  </div>
+  <aside>
+    <div class="row"><button id="start">Start camera</button><button id="stop" disabled>Stop camera</button></div>
+    <div class="row" id="animals"></div>
+    <label>Size <input type="range" id="size" min="0.8" max="1.8" step="0.02" value="1.12"></label>
+    <label>Width and depth <input type="range" id="width" min="0.8" max="1.6" step="0.02" value="1.05"></label>
+    <label>Move left or right <input type="range" id="x" min="-0.5" max="0.5" step="0.02" value="0"></label>
+    <label>Move down or up <input type="range" id="y" min="-0.5" max="0.5" step="0.02" value="0"></label>
+    <label><input type="checkbox" id="erase" checked> Erase hair and face that stick out</label>
+    <button id="capture">Capture empty background</button>
+    <small>For the cleanest erasing, press this, then step out of view for 3 seconds. Keep the camera still. Video stays in this browser.</small>
+  </aside>
+</main>
+<script type="module">
+const $=id=>document.getElementById(id);
+const video=$('video'),view=$('view'),gl=$('gl'),vctx=view.getContext('2d');
+const small=document.createElement('canvas'),sctx=small.getContext('2d',{willReadFrequently:true});
+const patch=document.createElement('canvas'),pctx=patch.getContext('2d');
+const say=t=>{if($('status').textContent!==t)$('status').textContent=t};
+let THREE,renderer,scene,camera,sun,head,landmarker,segmenter,stream,raf,W=0,H=0,PW=320,PH=240;
+let bg,known,hm,pimg,captureAt=0,token=0,choice='Dog',lastT=-1,lastNow=0,lastSeen=0,pose=null,note='';
+const cache={};
+
+/* ---------- selector ---------- */
+for(const n of ['No Avatar','Dog','Cat','Frog','Deer','Rabbit','Penguin']){
+  const b=document.createElement('button');
+  b.textContent=n;b.setAttribute('aria-pressed',n===choice);
+  b.onclick=()=>{choice=n;[...$('animals').children].forEach(c=>c.setAttribute('aria-pressed',c===b));select()};
+  $('animals').append(b);
+}
+
+/* ---------- model building ---------- */
+// Each head is a smooth blend of ellipsoids: [x,y,z, rx,ry,rz]. One unit = face width.
+function sdf(x,y,z,blobs){
+  let d=9;
+  for(const [cx,cy,cz,a,b,c] of blobs){
+    const u=(x-cx)/a,v=(y-cy)/b,w=(z-cz)/c;
+    const k0=Math.sqrt(u*u+v*v+w*w),k1=Math.sqrt(u*u/a/a+v*v/b/b+w*w/c/c);
+    const e=k1?k0*(k0-1)/k1:-Math.min(a,b,c);
+    const h=Math.max(.14-Math.abs(d-e),0)/.14;
+    d=Math.min(d,e)-h*h*.035;
+  }
+  return d;
+}
+function march(ox,oy,oz,dx,dy,dz,blobs){
+  for(let t=2.4;t>0;t-=.05){
+    if(sdf(ox+dx*t,oy+dy*t,oz+dz*t,blobs)<0){
+      let lo=t,hi=t+.05;
+      for(let i=0;i<6;i++){const m=(lo+hi)/2;sdf(ox+dx*m,oy+dy*m,oz+dz*m,blobs)<0?lo=m:hi=m}
+      return lo;
+    }
+  }
+  return .5;
+}
+const surfZ=(x,y,blobs)=>march(x,y,0,0,0,1,blobs);
+const mat=(color,roughness=.8)=>new THREE.MeshStandardMaterial({color,roughness});
+function mesh(g,geo,m,pos=[0,0,0],scale=[1,1,1]){
+  const o=new THREE.Mesh(geo,m);o.position.set(...pos);o.scale.set(...scale);
+  o.castShadow=o.receiveShadow=true;g.add(o);return o;
+}
+const ball=(g,c,pos,scale,r)=>mesh(g,new THREE.SphereGeometry(1,32,24),mat(c,r),pos,scale);
+function tube(g,pts,r,c){
+  const curve=new THREE.CatmullRomCurve3(pts.map(p=>new THREE.Vector3(...p)));
+  mesh(g,new THREE.TubeGeometry(curve,48,r,8),mat(c,.6));
+}
+function line(g,blobs,pts,c='#2a1710',r=.013){
+  const out=[];
+  for(let i=1;i<pts.length;i++)for(let j=0;j<=8;j++){
+    const x=pts[i-1][0]+(pts[i][0]-pts[i-1][0])*j/8,y=pts[i-1][1]+(pts[i][1]-pts[i-1][1])*j/8;
+    if(i===1||j)out.push([x,y,surfZ(x,y,blobs)+.008]);
+  }
+  tube(g,out,r,c);
+}
+function skull(g,blobs,base,patches,fur,stripes){
+  const geo=new THREE.SphereGeometry(1,128,96);geo.rotateY(-Math.PI/2);
+  const p=geo.attributes.position,colors=[],col=new THREE.Color(),tmp=new THREE.Color();
+  for(let i=0;i<p.count;i++){
+    const dx=p.getX(i),dy=p.getY(i),dz=p.getZ(i),t=march(0,0,0,dx,dy,dz,blobs);
+    const x=dx*t,y=dy*t,z=dz*t;p.setXYZ(i,x,y,z);
+    col.set(base);
+    if(stripes&&((y>.3&&Math.sin(x*24)>.6)||(Math.abs(x)>.5&&Math.sin(y*22+z*5)>.7)))col.set('#81431a');
+    for(const [c,cx,cy,cz,a,b,d] of patches){
+      const k=Math.hypot((x-cx)/a,(y-cy)/b,(z-cz)/d);
+      col.lerp(tmp.set(c),Math.min(1,Math.max(0,(1.15-k)/.3)));
+    }
+    col.multiplyScalar(.9+Math.random()*.2);colors.push(col.r,col.g,col.b);
+  }
+  geo.setAttribute('color',new THREE.Float32BufferAttribute(colors,3));geo.computeVertexNormals();
+  mesh(g,geo,new THREE.MeshStandardMaterial({vertexColors:true,roughness:fur?.95:.45}));
+  if(!fur)return;
+  const n=geo.attributes.normal,v=[],vc=[];
+  for(let i=0;i<p.count;i++){
+    const j=()=>(Math.random()-.5)*.025;
+    v.push(p.getX(i),p.getY(i),p.getZ(i),p.getX(i)+n.getX(i)*.03+j(),p.getY(i)+n.getY(i)*.03-.025+j(),p.getZ(i)+n.getZ(i)*.03+j());
+    const c=colors.slice(i*3,i*3+3);vc.push(...c,...c.map(k=>k*1.2));
+  }
+  const fg=new THREE.BufferGeometry();
+  fg.setAttribute('position',new THREE.Float32BufferAttribute(v,3));
+  fg.setAttribute('color',new THREE.Float32BufferAttribute(vc,3));
+  g.add(new THREE.LineSegments(fg,new THREE.LineBasicMaterial({vertexColors:true,transparent:true,opacity:.6})));
+}
+function eye(g,blobs,x,y,r,iris,pw,ph,lid){
+  const e=new THREE.Group();e.position.set(x,y,surfZ(x,y,blobs)-r*.4);e.rotation.y=x*.35;g.add(e);
+  ball(e,iris,[0,0,0],[r,r,r],.08);
+  ball(e,'#050403',[0,0,r*.9],[r*pw,r*ph,r*.15],.05);
+  ball(e,'#ffffff',[-r*.25,r*.3,r*1.06],[r*.13,r*.13,r*.05],0);
+  mesh(e,new THREE.TorusGeometry(r*.94,r*.13,10,40),mat(lid),[0,0,r*.42]);
+}
+function ears(g,o){
+  for(const s of [-1,1]){
+    const e=new THREE.Group();e.position.set(s*o.x,o.y,o.z||0);
+    e.rotation.z=o.floppy?s*(Math.PI+o.tilt):-s*o.tilt;g.add(e);
+    const geo=new THREE.SphereGeometry(1,40,32),p=geo.attributes.position;
+    for(let i=0;i<p.count;i++){
+      const t=(p.getY(i)+1)/2,u=p.getX(i);
+      p.setXYZ(i,u*o.w*(1-o.taper*t*t),t*o.h,p.getZ(i)*.09-u*u*.07);
+    }
+    geo.computeVertexNormals();
+    mesh(e,geo,mat(o.color,.95));
+    if(o.inner)mesh(e,geo,mat(o.inner),[0,o.h*.12,.065],[.65,.75,.55]);
+  }
+}
+function whiskers(g,blobs,y){
+  for(const s of [-1,1])for(const i of [-1,0,1]){
+    const a=[s*.2,y+i*.055],z=surfZ(...a,blobs);
+    tube(g,[[...a,z],[s*.62,y+i*.11,z],[s*1.15,y+i*.17-.08,z-.3]],.005,'#f4efe4');
+  }
+}
+const both=(c,x,...r)=>[[c,-x,...r],[c,x,...r]];
+
+const builders={
+Dog(g){
+  const b=[[0,0,-.06,.75,.9,.76],[0,-.32,.55,.4,.34,.62],[0,-.52,.3,.46,.34,.5],[0,.25,.34,.48,.3,.4]];
+  skull(g,b,'#bd7233',[...both('#7d4421',.55,.3,.2,.34,.45,.6),['#fff0d8',0,.35,.7,.13,.65,.5],['#fff0d8',0,-.45,.85,.5,.4,.65]],true);
+  ears(g,{x:.7,y:.66,z:.2,w:.29,h:1.05,taper:.25,tilt:.24,floppy:true,color:'#643418'});
+  for(const s of [-1,1])eye(g,b,s*.3,.11,.115,'#4a2309',.55,.55,'#5b3119');
+  ball(g,'#17100e',[0,-.2,surfZ(0,-.2,b)],[.17,.12,.11],.25);
+  ball(g,'#d9697a',[0,-.55,surfZ(0,-.55,b)],[.1,.12,.04],.5);
+  line(g,b,[[0,-.3],[0,-.45]]);line(g,b,[[-.25,-.5],[-.12,-.53],[0,-.45],[.12,-.53],[.25,-.5]]);
+},
+Cat(g){
+  const b=[[0,0,-.06,.76,.9,.74],...[-1,1].flatMap(s=>[[s*.42,-.25,.08,.5,.42,.56],[s*.14,-.34,.6,.22,.18,.24]]),[0,-.58,.34,.28,.2,.36]];
+  skull(g,b,'#d98d40',[['#fdebcf',0,-.43,.82,.4,.28,.5],['#fdebcf',0,-.8,.45,.45,.25,.6]],true,true);
+  ears(g,{x:.48,y:.62,w:.36,h:.68,taper:.93,tilt:.34,color:'#c9782f',inner:'#e8999c'});
+  for(const s of [-1,1])eye(g,b,s*.3,.07,.155,'#9cc63a',.17,.78,'#3d240f');
+  ball(g,'#d9707c',[0,-.22,surfZ(0,-.22,b)],[.085,.058,.05],.4);
+  line(g,b,[[0,-.27],[0,-.4]]);line(g,b,[[-.18,-.46],[0,-.4],[.18,-.46]]);
+  whiskers(g,b,-.33);
+},
+Frog(g){
+  const b=[[0,-.12,-.06,.98,.76,.76],[0,-.45,.18,.9,.43,.66],[0,.18,-.1,.74,.7,.7],[-.52,.55,.2,.34,.35,.34],[.52,.55,.2,.34,.35,.34]];
+  skull(g,b,'#55a534',[['#e4e69a',0,-.75,.55,.95,.38,.8],...both('#2e6a22',.68,.05,.35,.17,.14,.4),...both('#2e6a22',.22,.5,.5,.14,.19,.4),['#2e6a22',0,.75,-.2,.3,.3,.4]],false);
+  for(const s of [-1,1]){
+    eye(g,b,s*.53,.62,.21,'#eab321',.68,.3,'#478c2b');
+    ball(g,'#173310',[s*.13,.12,surfZ(s*.13,.12,b)],[.04,.026,.02],.4);
+  }
+  line(g,b,[[-.84,-.18],[-.5,-.36],[0,-.43],[.5,-.36],[.84,-.18]],'#1f4416',.022);
+},
+Deer(g){
+  const b=[[0,.05,-.08,.72,.87,.74],[0,-.25,.5,.36,.4,.6],[0,-.48,.92,.27,.27,.42],[0,-.55,.2,.42,.35,.46]];
+  skull(g,b,'#aa6c38',[...both('#f2e3c6',.37,.14,.55,.23,.21,.45),['#63391f',0,.3,.75,.17,.65,.55],['#f2e3c6',0,-.55,1.04,.34,.24,.24],['#f2e3c6',0,-.82,.5,.34,.2,.8]],true);
+  ears(g,{x:.56,y:.5,z:-.1,w:.27,h:.9,taper:.82,tilt:1.08,color:'#96592c',inner:'#ead2bd'});
+  for(const s of [-1,1]){
+    eye(g,b,s*.37,.14,.115,'#2e1708',.6,.55,'#4b2a15');
+    tube(g,[[s*.24,.75,0],[s*.45,1.22,-.06],[s*.8,1.52,0],[s*.83,1.9,.12]],.062,'#cdb489');
+    tube(g,[[s*.44,1.2,-.05],[s*.36,1.45,.08],[s*.36,1.65,.18]],.043,'#cdb489');
+    tube(g,[[s*.75,1.48,0],[s*1,1.58,.04],[s*1.14,1.82,.08]],.04,'#cdb489');
+  }
+  ball(g,'#1c1210',[0,-.43,surfZ(0,-.43,b)],[.17,.11,.09],.25);
+  line(g,b,[[0,-.53],[0,-.62]]);line(g,b,[[-.17,-.66],[0,-.62],[.17,-.66]]);
+},
+Rabbit(g){
+  const b=[[0,.02,-.06,.74,.88,.74],[-.36,-.36,.24,.47,.4,.52],[.36,-.36,.24,.47,.4,.52],[0,-.23,.5,.3,.3,.35]];
+  skull(g,b,'#bfb2a5',[['#fbf7f0',0,-.45,.82,.48,.3,.48],...both('#f4ede3',.33,.1,.6,.21,.19,.4)],true);
+  ears(g,{x:.27,y:.72,z:-.05,w:.23,h:1.3,taper:.4,tilt:.17,color:'#b5a79a',inner:'#eea5b3'});
+  for(const s of [-1,1]){
+    eye(g,b,s*.33,.1,.13,'#32150d',.6,.6,'#8d7769');
+    ball(g,'#fffdf5',[s*.045,-.54,surfZ(s*.045,-.54,b)],[.04,.075,.03],.3);
+  }
+  ball(g,'#de7f91',[0,-.2,surfZ(0,-.2,b)],[.09,.06,.05],.5);
+  line(g,b,[[0,-.25],[0,-.43]]);line(g,b,[[-.17,-.5],[0,-.43],[.17,-.5]]);
+  whiskers(g,b,-.32);
+},
+Penguin(g){
+  const b=[[0,0,-.06,.77,.94,.77],[0,-.43,.02,.8,.53,.73]];
+  skull(g,b,'#151a23',[...both('#f8f5ec',.29,-.05,.66,.4,.46,.55),['#f8f5ec',0,-.62,.6,.72,.5,.66],...both('#f3a51e',.72,-.3,.05,.23,.36,.45)],false);
+  for(const s of [-1,1])eye(g,b,s*.29,.09,.095,'#2b160b',.62,.62,'#0d1016');
+  const z=surfZ(0,-.2,b);
+  for(const [r,len,y,c] of [[.17,.6,-.19,'#252a33'],[.12,.46,-.28,'#ef8a20']]){
+    const geo=new THREE.ConeGeometry(r,len,32);geo.rotateX(Math.PI/2);
+    mesh(g,geo,mat(c,.35),[0,y,z+len/2-.08],[1,.58,1]);
+  }
+}};
+
+function select(){
+  if(!scene)return;
+  if(head)scene.remove(head);
+  head=null;
+  if(choice==='No Avatar')return;
+  if(!cache[choice]){const g=new THREE.Group();builders[choice](g);cache[choice]=g}
+  head=cache[choice];head.visible=false;scene.add(head);
+}
+
+/* ---------- setup ---------- */
+function initScene(){
+  renderer=new THREE.WebGLRenderer({canvas:gl,alpha:true,antialias:true});
+  renderer.shadowMap.enabled=true;renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+  scene=new THREE.Scene();
+  camera=new THREE.OrthographicCamera(-1,1,1,-1,.1,8000);camera.position.z=3000;
+  sun=new THREE.DirectionalLight(0xfff2df,2.2);sun.castShadow=true;sun.shadow.bias=-.0005;
+  const rim=new THREE.DirectionalLight(0xa8caff,1);rim.position.set(1,.6,-.4);
+  scene.add(new THREE.HemisphereLight(0xfff6e8,0x46525c,1.7),sun,sun.target,rim);
+}
+async function loadLibraries(){
+  if(landmarker)return;
+  say('Loading 3D and face tracking. This needs internet…');
+  THREE=await import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js');
+  if(!renderer){
+    try{initScene()}catch{throw new Error('WebGL is unavailable. Turn on hardware acceleration or try another browser.')}
+  }
+  const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+  const mp=await import(base+'/vision_bundle.mjs');
+  const files=await mp.FilesetResolver.forVisionTasks(base+'/wasm');
+  const build=(Task,model,extra)=>{
+    const make=delegate=>Task.createFromOptions(files,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/'+model,delegate},runningMode:'VIDEO',...extra});
+    return make('GPU').catch(()=>make('CPU'));
+  };
+  landmarker=await build(mp.FaceLandmarker,'face_landmarker/face_landmarker/float16/1/face_landmarker.task',{numFaces:1,outputFacialTransformationMatrixes:true});
+  build(mp.ImageSegmenter,'image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite',{outputCategoryMask:true,outputConfidenceMasks:false})
+    .then(s=>segmenter=s).catch(()=>note=' (hair erasing failed to load)');
+}
+function resize(){
+  W=video.videoWidth;H=video.videoHeight;PH=Math.round(PW*H/W);
+  view.width=W;view.height=H;small.width=patch.width=PW;small.height=patch.height=PH;
+  renderer.setSize(W,H,false);
+  Object.assign(camera,{left:-W/2,right:W/2,top:H/2,bottom:-H/2});camera.updateProjectionMatrix();
+  $('stage').style.setProperty('--a',W/H);
+  bg=new Uint8ClampedArray(PW*PH*4);known=new Uint8Array(PW*PH);hm=new Uint8Array(PW*PH);pimg=pctx.createImageData(PW,PH);
+  pose=null;
+}
+
+/* ---------- hair and face erasing ---------- */
+const isHead=v=>v===1||v===3||v===5; // hair, face skin, accessories
+function erase(mask,show){
+  const d=sctx.getImageData(0,0,PW,PH).data,out=pimg.data;
+  const all=captureAt&&performance.now()>captureAt;
+  for(let i=0;i<PW*PH;i++){
+    hm[i]=isHead(mask[i])||isHead(mask[i-3])||isHead(mask[i+3])||isHead(mask[i-3*PW])||isHead(mask[i+3*PW])?1:0;
+    if(all||(!hm[i]&&mask[i]===0)){bg.set(d.subarray(i*4,i*4+4),i*4);known[i]=1}
+  }
+  if(all){captureAt=0;note=' (background captured)'}
+  if(!show||!pose)return false;
+  const k=PW/W,s=pose.s*k,cx=(pose.p.x+W/2)*k,cy=(H/2-pose.p.y)*k-.12*s;
+  out.fill(0);
+  for(let y=0;y<PH;y++){
+    const row=y*PW;let l=-1,r=0;
+    for(let x=0;x<PW;x++){
+      const i=row+x;
+      if(!hm[i]){l=x;continue}
+      if(Math.hypot((x-cx)/(1.45*s),(y-cy)/(1.75*s))>1)continue;
+      if(r<=x){r=x+1;while(r<PW&&hm[row+r])r++}
+      const a=l>=0?l:r,b=r<PW?r:l,t=(x-l)/(r-l);
+      if(!known[i]&&(a>=PW||b<0))continue;
+      for(let c=0;c<3;c++)out[i*4+c]=known[i]?bg[i*4+c]:d[(row+a)*4+c]*(1-t)+d[(row+b)*4+c]*t;
+      out[i*4+3]=255;
+    }
+  }
+  pctx.putImageData(pimg,0,0);return true;
+}
+
+/* ---------- tracking ---------- */
+function track(result,now){
+  const lm=result.faceLandmarks?.[0];
+  if(!lm)return false;
+  const P=i=>new THREE.Vector3(lm[i].x*W-W/2,H/2-lm[i].y*H,-lm[i].z*W);
+  const a=P(234),b=P(454),top=P(10),chin=P(152);
+  const s=(a.distanceTo(b)+top.distanceTo(chin)*.82)/2,p=a.clone().add(b).multiplyScalar(.5);
+  const q=new THREE.Quaternion(),data=result.facialTransformationMatrixes?.[0]?.data;
+  if(data)new THREE.Matrix4().fromArray(data).decompose(new THREE.Vector3(),q,new THREE.Vector3());
+  else{
+    const x=b.clone().sub(a).normalize(),z=x.clone().cross(top.clone().sub(chin)).normalize();
+    q.setFromRotationMatrix(new THREE.Matrix4().makeBasis(x,z.clone().cross(x),z));
+  }
+  if(!pose||now-lastSeen>600)pose={p,s,q};
+  else{
+    // Adaptive smoothing: gentle when still, quick when you move
+    const dt=Math.min(.1,(now-lastNow)/1000),f=rate=>1-Math.exp(-dt*rate);
+    pose.p.lerp(p,f(12+pose.p.distanceTo(p)/s*120));
+    pose.s+=(s-pose.s)*f(8+Math.abs(s-pose.s)/s*100);
+    pose.q.slerp(q,f(14+pose.q.angleTo(q)*60));
+  }
+  lastSeen=now;return true;
+}
+function place(){
+  const u=pose.s,S=u*$('size').value,w=S*$('width').value;
+  head.position.set(0,.12*u,-.1*u).applyQuaternion(pose.q).add(pose.p);
+  head.position.x-=$('x').value*u;head.position.y+=$('y').value*u; // x is flipped by the mirror
+  head.quaternion.copy(pose.q);head.scale.set(w,S,w);
+  sun.target.position.copy(head.position);
+  sun.position.set(.8*S,1.2*S,2*S).add(head.position);
+  Object.assign(sun.shadow.camera,{left:-2.5*S,right:2.5*S,top:2.5*S,bottom:-2.5*S,near:1,far:6*S});
+  sun.shadow.camera.updateProjectionMatrix();sun.shadow.normalBias=.015*S;
+}
+function loop(){
+  raf=requestAnimationFrame(loop);
+  if(video.readyState<2||video.currentTime===lastT)return;
+  lastT=video.currentTime;
+  try{
+    if(video.videoWidth!==W||video.videoHeight!==H)resize();
+    const now=performance.now();
+    vctx.drawImage(video,0,0,W,H);
+    const found=track(landmarker.detectForVideo(view,now),now);
+    const recent=pose&&now-lastSeen<250,on=recent&&!!head;
+    if(segmenter&&($('erase').checked||captureAt)){
+      sctx.drawImage(view,0,0,PW,PH);
+      let draw=false;
+      segmenter.segmentForVideo(small,now,r=>{
+        draw=erase(r.categoryMask.getAsUint8Array(),on&&$('erase').checked);
+        r.categoryMask.close();
+      });
+      if(draw)vctx.drawImage(patch,0,0,W,H);
+    }
+    if(head){head.visible=!!pose;if(pose)place()}
+    gl.style.opacity=on?1:0;
+    renderer.render(scene,camera);
+    lastNow=now;
+    const wait=Math.ceil((captureAt-now)/1000);
+    say(captureAt?`Step out of view… ${Math.max(0,wait)}`:(found?'Face found':'Face not found. Face the camera in good light.')+note);
+  }catch(e){stop();say('Tracking error: '+e.message)}
+}
+
+/* ---------- camera ---------- */
+async function start(){
+  const mine=++token;
+  $('start').disabled=true;$('stop').disabled=false;note='';
+  try{
+    if(!navigator.mediaDevices?.getUserMedia)throw new Error('Camera needs localhost or HTTPS and a current browser.');
+    await loadLibraries();
+    if(mine!==token)return;
+    select();
+    say('Allow camera access when your browser asks.');
+    let s;
+    try{s=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'user'},width:{ideal:1280},height:{ideal:720}}})}
+    catch(e){if(e.name!=='OverconstrainedError')throw e;s=await navigator.mediaDevices.getUserMedia({video:true,audio:false})}
+    if(mine!==token){s.getTracks().forEach(t=>t.stop());return}
+    stream=s;video.srcObject=s;await video.play();
+    W=0;lastT=-1;loop();
+  }catch(e){
+    if(mine!==token)return;
+    const msg={NotAllowedError:'Camera permission was blocked. Allow it in the address bar, then try again.',NotFoundError:'No camera was found.',NotReadableError:'The camera is busy. Close other apps that use it.'};
+    stop();say(msg[e.name]||'Could not start: '+e.message);
+  }
+}
+function stop(){
+  token++;cancelAnimationFrame(raf);
+  stream?.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;
+  pose=null;captureAt=0;gl.style.opacity=0;
+  vctx.clearRect(0,0,view.width,view.height);
+  $('start').disabled=false;$('stop').disabled=true;say('Camera stopped.');
+}
+$('start').onclick=start;
+$('stop').onclick=stop;
+$('capture').onclick=()=>{
+  if(stream&&segmenter)captureAt=performance.now()+3000;
+  else say('Start the camera and wait a few seconds first.');
+};
+</script>
+</body>
+</html>
